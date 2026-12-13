@@ -1,0 +1,59 @@
+name: Bug report
+description: Something doesn't work or a number looks wrong
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. The job's `log.txt` helps most: it's in `%LOCALAPPDATA%\Hangtime\jobs\<job>\log.txt`.
+        Please don't attach model files you're not allowed to share.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: input
+    id: hangtime-version
+    attributes:
+      label: Hangtime version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: bambu-version
+    attributes:
+      label: Bambu Studio version
+      description: Shown in Hangtime's Settings, or in Bambu Studio under Help > About.
+      placeholder: "02.09.02.62"
+    validations:
+      required: true
+  - type: input
+    id: windows-version
+    attributes:
+      label: Windows version
+      placeholder: "Windows 11 24H2"
+  - type: input
+    id: printer
+    attributes:
+      label: Printer and nozzles
+      placeholder: "X2D, 2 x 0.4 mm"
+  - type: input
+    id: error
+    attributes:
+      label: Error code or message
+      description: For example "-24 File version not supported".
+  - type: textarea
+    id: log
+    attributes:
+      label: log.txt
+      description: Paste the relevant part of the job's log.txt.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I removed personal information and didn't attach model files I'm not allowed to share.
+          required: true

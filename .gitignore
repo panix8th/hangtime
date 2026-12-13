@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# PyInstaller output (keep packaging/hangtime.spec)
+build/
+dist/
+
+# Model and print files: most models are not licensed for redistribution
+*.3mf
+*.gcode
+*.gcode.3mf
+*.stl
+*.step
+*.stp
+*.obj
+
+# Test fixtures are your own local files
+tests/fixtures/*
+!tests/fixtures/README.md
+
+# Local debug output
+jobs/
+*.log
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+.DS_Store

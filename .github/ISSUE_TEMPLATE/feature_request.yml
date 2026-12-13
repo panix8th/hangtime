@@ -1,0 +1,29 @@
+name: Feature or rule idea
+description: Suggest a new check, a new suggestion or an improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What costs you time or effort today?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What should Hangtime do?
+    validations:
+      required: true
+  - type: textarea
+    id: rule
+    attributes:
+      label: For a new rule
+      description: Which Bambu Studio setting (key or name), when it should fire, what value it should propose, and the trade-off.
+  - type: dropdown
+    id: fit-safe
+    attributes:
+      label: Could this change outer size or holes?
+      options:
+        - "No, it only acts inside the part or on supports"
+        - "Yes, it should be locked in fit-safe mode"
+        - "Not sure"
