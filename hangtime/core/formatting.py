@@ -39,6 +39,14 @@ def format_dhms(seconds: float) -> str:
     return f"{round(remaining)}s"
 
 
+def format_hms(seconds: float) -> str:
+    """For tables that need seconds: "1:24:03"."""
+    total = int(math.floor(abs(seconds) + 0.5))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{'-' if seconds < 0 and total else ''}{hours}:{minutes:02d}:{secs:02d}"
+
+
 def format_grams(grams: float) -> str:
     return f"{grams:.1f} g"
 

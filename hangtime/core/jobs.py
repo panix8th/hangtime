@@ -53,6 +53,12 @@ class Job:
     def run_dir(self, variant: str) -> Path:
         return self.root / "runs" / variant
 
+    def variant_path(self, variant: str) -> Path:
+        """Where a test copy goes: variants\\<name>.3mf, a fixed name (section 7)."""
+        folder = self.root / "variants"
+        folder.mkdir(exist_ok=True)
+        return folder / f"{variant}.3mf"
+
     def log(self, *lines: str) -> None:
         """Append lines to log.txt with a timestamp; safe to call from several threads."""
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

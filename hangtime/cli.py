@@ -1,57 +1,44 @@
 r"""Hangtime's command line, for development and troubleshooting (no window).
 
     python -m hangtime.cli info "<project>.3mf" [--plate N] [--key KEY] [--all]
+    python -m hangtime.cli analyze "<project>.3mf" [--plate N] [--no-fit-safe]
+    python -m hangtime.cli measure "<project>.3mf" [--plate N] [--tick IDS] [--untick IDS]
+                                   [--variants NAMES] [--reference OTHER.3mf]
     python -m hangtime.cli slice "<project>.3mf" [--plate N]
 
 `info` lists a project's plates and shows, for each object on one plate, the
 filament and nozzle it prints with and the effective value of its settings,
-with where each value comes from. `slice` slices one plate of an unchanged
-project with your installed Bambu Studio and prints the print time, the
-filament weight and the time per feature, so they can be compared with what
-the Bambu Studio GUI shows. The file you name is never modified: `info` only
-reads it, and `slice` works on a copy inside a new job folder.
+with where each value comes from. `analyze` runs the rules on one plate and
+lists the suggestions. `measure` writes the test copies (V0 unchanged, one per
+ticked suggestion, and Vall), slices them one after another and compares the
+times. `slice` slices one plate of an unchanged project. The file you name is
+never modified: `info` and `analyze` only read it, `measure` and `slice` work
+on a copy inside a new job folder.
 """
 
 from __future__ import annotations
 
 import argparse
+import shutil
 import sys
 import threading
 import time
 from pathlib import Path
 
 from . import __version__
-from .core import bambu_cli, threemf
+from .core import bambu_cli, rules, threemf, variants
 from .core.config import load_config
-from .core.formatting import format_dhms, format_grams, format_hm
+from .core.formatting import (
+    format_dhms,
+    format_grams,
+    format_hm,
+    format_hms,
+    format_signed_grams,
+    format_signed_hm,
+)
 from .core.jobs import start_job
 
 PROGRESS_EVERY_S = 30
-
-# The settings the rules in section 4 of the build prompt look at. `info` shows them for every
-# object, overridden or not. Milestone 3 takes them from the rules table in rules.py instead.
-RULE_KEYS = (
-    "layer_height",
-    "wall_loops",
-    "top_shell_layers",
-    "top_shell_thickness",
-    "sparse_infill_density",
-    "ironing_type",
-    "brim_width",
-    "enable_support",
-    "support_base_pattern_spacing",
-    "support_interface_top_layers",
-    "enable_overhang_speed",
-    "overhang_2_4_speed",
-    "overhang_3_4_speed",
-    "overhang_4_4_speed",
-    "overhang_totally_speed",
-    "outer_wall_speed",
-    "inner_wall_speed",
-    "sparse_infill_speed",
-    "internal_solid_infill_speed",
-    "support_speed",
-)
 VALUE_WIDTH = 40  # longer values (G-code snippets, long lists) are cut short in tables
 
 
@@ -70,8 +57,7 @@ def _parser() -> argparse.ArgumentParser:
     info_cmd = commands.add_parser(
         "info", help="show a project's plates, objects and effective settings (only reads the file)"
     )
-    info_cmd.add_argument("project", type=Path, help="a Bambu Studio project .3mf")
-    info_cmd.add_argument("--plate", type=int, default=1, help="the plate to show in detail, starting at 1 (default: 1)")
+    _add_project_arguments(info_cmd, plate_help="the plate to show in detail")
     info_cmd.add_argument(
         "--key", action="append", default=[], metavar="KEY", help="also show this setting; repeat for more"
     )
@@ -80,39 +66,75 @@ def _parser() -> argparse.ArgumentParser:
     )
     info_cmd.set_defaults(func=cmd_info)
 
+    analyze_cmd = commands.add_parser("analyze", help="list the suggestions for one plate (only reads the file)")
+    _add_project_arguments(analyze_cmd)
+    _add_fit_safe_argument(analyze_cmd)
+    analyze_cmd.set_defaults(func=cmd_analyze)
+
+    measure_cmd = commands.add_parser(
+        "measure", help="write test copies for one plate, slice them one after another and compare the times"
+    )
+    _add_project_arguments(measure_cmd)
+    _add_fit_safe_argument(measure_cmd)
+    measure_cmd.add_argument("--tick", default="", metavar="IDS", help="tick these suggestions, e.g. 4B,6")
+    measure_cmd.add_argument("--untick", default="", metavar="IDS", help="untick these suggestions, e.g. 5")
+    measure_cmd.add_argument(
+        "--variants", metavar="NAMES", help="slice only these besides V0, e.g. Vall or V1,V3 (default: all)"
+    )
+    measure_cmd.add_argument("--reference", type=Path, help="also slice this project file's plate, for comparison")
+    _add_slicer_arguments(measure_cmd)
+    measure_cmd.set_defaults(func=cmd_measure)
+
     slice_cmd = commands.add_parser("slice", help="slice one plate of an unchanged project and print the results")
-    slice_cmd.add_argument("project", type=Path, help="a Bambu Studio project .3mf")
-    slice_cmd.add_argument("--plate", type=int, default=1, help="plate number, starting at 1 (default: 1)")
-    slice_cmd.add_argument("--exe", type=Path, help="the bambu-studio.exe to use instead of the detected one")
-    slice_cmd.add_argument(
-        "--timeout", type=float, metavar="MINUTES", help="stop the slice after this many minutes (default: 20)"
-    )
-    slice_cmd.add_argument(
-        "--jobs-dir", type=Path, help=r"where to create the job folder (default: %%LOCALAPPDATA%%\Hangtime\jobs)"
-    )
-    slice_cmd.add_argument("--keep-files", action="store_true", help="keep plate_N.gcode in the run folder")
-    slice_cmd.add_argument(
-        "--allow-newer-file",
-        action="store_true",
-        help="slice a project saved by a newer Bambu Studio (only after error -24)",
-    )
+    _add_project_arguments(slice_cmd)
+    _add_slicer_arguments(slice_cmd)
     slice_cmd.set_defaults(func=cmd_slice)
     return parser
 
 
+def _add_project_arguments(parser: argparse.ArgumentParser, plate_help: str = "the plate") -> None:
+    parser.add_argument("project", type=Path, help="a Bambu Studio project .3mf")
+    parser.add_argument("--plate", type=int, default=1, help=f"{plate_help}, starting at 1 (default: 1)")
+
+
+def _add_fit_safe_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--no-fit-safe",
+        dest="fit_safe",
+        action="store_false",
+        help="also allow changes that can change the outer size, holes or surface",
+    )
+
+
+def _add_slicer_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--exe", type=Path, help="the bambu-studio.exe to use instead of the detected one")
+    parser.add_argument(
+        "--timeout", type=float, metavar="MINUTES", help="stop a slice after this many minutes (default: 20)"
+    )
+    parser.add_argument(
+        "--jobs-dir", type=Path, help=r"where to create the job folder (default: %%LOCALAPPDATA%%\Hangtime\jobs)"
+    )
+    parser.add_argument("--keep-files", action="store_true", help="keep plate_N.gcode in the run folders")
+    parser.add_argument(
+        "--allow-newer-file",
+        action="store_true",
+        help="slice a project saved by a newer Bambu Studio (only after error -24)",
+    )
+
+
+# ---------------------------------------------------------------------------
+# info
+
+
 def cmd_info(args: argparse.Namespace) -> int:
-    path: Path = args.project
-    if not path.is_file():
-        return _fail(f"File not found: {path}")
-    try:
-        project = threemf.read_project(path)
-        plate = project.plate(args.plate)
-    except threemf.ProjectError as exc:
-        return _fail(str(exc))
+    loaded = _read(args.project, args.plate)
+    if isinstance(loaded, int):
+        return loaded
+    project, plate = loaded
 
     _print_rows(
         [
-            ("Project", str(path)),
+            ("Project", str(args.project)),
             ("Saved by", project.saved_by or "unknown"),
             ("Printer", _value_text(project.settings.get("printer_settings_id", "unknown"))),
             ("Process", _value_text(project.settings.get("print_settings_id", "unknown"))),
@@ -191,7 +213,7 @@ def _print_object(
     if show_all:
         others = sorted(set(project.settings) - set(keys)) + list(extra_keys)
     else:
-        others = [*RULE_KEYS, *extra_keys]
+        others = [*_rule_keys(), *extra_keys]
     keys += [key for key in dict.fromkeys(others) if key not in keys]
     print()
     _print_table(
@@ -209,6 +231,11 @@ def _print_object(
                 without = "not set" if below.source == "missing" else f"{_setting_cells(below)[1]} ({below.source})"
                 rows.append((own[0], own[1], own[2], without, own[4]))
             _print_table(("Setting", "In use", "From", "Without the part override", "All nozzle entries"), rows)
+
+
+def _rule_keys() -> list[str]:
+    """Every setting the rules in rules.py read or change."""
+    return list(dict.fromkeys(key for rule in rules.RULES for key in (*rule.keys, *rule.reads)))
 
 
 def _setting_cells(setting: threemf.Setting) -> tuple[str, str, str, str, str]:
@@ -231,25 +258,240 @@ def _setting_cells(setting: threemf.Setting) -> tuple[str, str, str, str, str]:
     return (setting.key, in_use, setting.source, project_value, entries)
 
 
-def _in_use_text(values: tuple[str, ...]) -> str:
-    return " / ".join(values) if values else "? (nozzle unknown)"
+# ---------------------------------------------------------------------------
+# analyze
 
 
-def _value_text(value: object) -> str:
-    """A setting value on one line, cut to VALUE_WIDTH characters."""
-    text = ",".join(str(item) for item in value) if isinstance(value, list) else str(value)
-    text = text.replace("\r", "").replace("\n", "\\n")
-    return text if len(text) <= VALUE_WIDTH else text[: VALUE_WIDTH - 3].rstrip() + "..."
+def cmd_analyze(args: argparse.Namespace) -> int:
+    loaded = _read(args.project, args.plate)
+    if isinstance(loaded, int):
+        return loaded
+    project, plate = loaded
+    analysis = rules.analyze(project, plate, fit_safe=args.fit_safe)
+    print(f"Plate {plate.number} of {args.project.name}")
+    _print_analysis(analysis)
+    return 0
 
 
-def _print_table(headers: tuple[str, ...], rows: list[tuple[str, ...]], indent: str = "    ") -> None:
-    widths = [max(len(row[column]) for row in (headers, *rows)) for column in range(len(headers))]
-    for row in (headers, *rows):
-        print(indent + "  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
+def _print_analysis(analysis: rules.Analysis) -> None:
+    if analysis.fit_safe:
+        print("Fit-safe mode on: keeps outer size and holes identical, for parts that must fit pieces already printed.")
+    else:
+        print("Fit-safe mode off: changes may alter the outer size, holes or surface.")
+
+    print("\nSuggestions ([x] ticked, [ ] not ticked, [-] locked)")
+    if not analysis.suggestions:
+        print("  none: no rule fires on this plate")
+    for suggestion in analysis.suggestions:
+        mark = "[-]" if suggestion.locked else "[x]" if suggestion.ticked else "[ ]"
+        tags = ", ".join(suggestion.tags)
+        print(f"  {mark} {suggestion.id:<4} {suggestion.rule.title}: {suggestion.option.label}   ({tags})")
+        for object_id in suggestion.changes:
+            changes = "; ".join(
+                _change_text(suggestion.current[object_id][key], value)
+                for key, value in suggestion.changes[object_id].items()
+            )
+            print(f'           "{suggestion.names[object_id]}": {changes}')
+        print(f"           {suggestion.rule.reason}")
+        if suggestion.locked:
+            print(f"           Locked. {suggestion.locked}")
+
+    print("\nInfo only (Hangtime doesn't change these)")
+    if not analysis.info:
+        print("  nothing to report")
+    for item in analysis.info:
+        print(f"  {item.topic}: {item.text}")
+
+    if analysis.skipped:
+        print("\nSkipped rules (settings missing from this project)")
+        for skipped in analysis.skipped:
+            print(f"  {skipped.rule.id} {skipped.rule.title}: no {', '.join(skipped.missing)}")
 
 
-def _count(number: int, noun: str) -> str:
-    return f"{number} {noun}" + ("" if number == 1 else "s")
+def _change_text(setting: threemf.Setting, new: str | None) -> str:
+    now = _in_use_text(setting.values_in_use) if setting.per_variant else _value_text(setting.raw)
+    if new is None:
+        if setting.per_variant:
+            after = _in_use_text(setting.project_values_in_use)
+        else:
+            after = _value_text(setting.project_raw)
+        after += " (project)"
+    else:
+        after = new
+    return f"{setting.key} {now} ({setting.source}) -> {after}"
+
+
+# ---------------------------------------------------------------------------
+# measure
+
+
+def cmd_measure(args: argparse.Namespace) -> int:
+    path: Path = args.project
+    if not path.is_file():
+        return _fail(f"File not found: {path}")
+    if args.plate < 1:
+        return _fail("Plate numbers start at 1.")
+    try:
+        threemf.check_project_archive(path)
+        if args.reference is not None:
+            if not args.reference.is_file():
+                return _fail(f"File not found: {args.reference}")
+            threemf.check_project_archive(args.reference)
+    except threemf.ProjectError as exc:
+        return _fail(str(exc))
+    config = load_config()
+    studio = _find_studio(args.exe, config)
+    if isinstance(studio, int):
+        return studio
+
+    job = start_job(path, jobs_root=args.jobs_dir)
+    job.log(f"bambu-studio.exe {studio.path} (version {studio.version}, {studio.source_text})")
+    try:
+        project = threemf.read_project(job.input_copy)  # the copy: nothing else touches it
+        plate = project.plate(args.plate)
+    except threemf.ProjectError as exc:
+        return _fail(str(exc))
+
+    analysis = rules.analyze(project, plate, fit_safe=args.fit_safe)
+    try:
+        for suggestion_id in _ids(args.tick):
+            analysis.tick(suggestion_id)
+        for suggestion_id in _ids(args.untick):
+            analysis.untick(suggestion_id)
+    except (KeyError, ValueError) as exc:
+        return _fail(str(exc.args[0]))
+
+    plans = rules.variant_plans(analysis)
+    if args.variants:
+        wanted = {name.lower() for name in _ids(args.variants)} | {"v0"}
+        unknown = wanted - {plan.name.lower() for plan in plans}
+        if unknown:
+            known = ", ".join(plan.name for plan in plans)
+            return _fail(f"No variant {', '.join(sorted(unknown))} (variants: {known}).")
+        plans = [plan for plan in plans if plan.name.lower() in wanted]
+
+    _print_rows(
+        [
+            ("Hangtime", __version__),
+            ("Bambu Studio", f"{studio.path} (version {studio.version or 'unknown'})"),
+            ("Project", str(path)),
+            ("Plate", str(plate.number)),
+            ("Job folder", str(job.root)),
+        ]
+    )
+    print()
+    _print_analysis(analysis)
+
+    print("\nTest copies")
+    files: list[tuple[str, str, Path]] = []
+    for plan in plans:
+        try:
+            written = variants.write_variant(
+                project, plate.number, plan.edits, job.variant_path(plan.name), fit_safe=args.fit_safe
+            )
+        except variants.VariantError as exc:
+            job.log(f"{plan.name}: not written: {exc}")
+            return _fail(f"{plan.name} couldn't be written: {exc}")
+        job.log(f"{plan.name}: wrote {written.path} ({plan.description})")
+        for change in written.changes:
+            job.log(f"  {_line_change_text(change)}")
+        print(f"  {plan.name}: {plan.description}")
+        for change in written.changes:
+            print(f"      {_line_change_text(change)}")
+        if written.dropped_entries:
+            print(f"      left out stale G-code: {', '.join(written.dropped_entries)}")
+        files.append((plan.name, plan.description, written.path))
+    if args.reference is not None:
+        copy = job.variant_path("reference")
+        shutil.copyfile(args.reference, copy)
+        job.log(f"reference: copied {args.reference.absolute()} to {copy}")
+        print(f"  reference: {args.reference.name} (a copy, sliced as it is)")
+        files.append(("reference", args.reference.name, copy))
+
+    timeout_s = (args.timeout if args.timeout is not None else config.timeout_minutes) * 60
+    results: list[tuple[str, str, bambu_cli.SliceRun]] = []
+    for number, (name, description, file) in enumerate(files, 1):
+        print(f"\nSlicing {name} ({number} of {len(files)}), plate {plate.number}...", flush=True)
+        run = _slice_with_progress(studio, file, plate.number, job.run_dir(name), timeout_s, args.allow_newer_file)
+        job.log(f"{name}:", *run.log_lines())
+        if run.ok and not args.keep_files and run.gcode_path is not None:
+            run.gcode_path.unlink(missing_ok=True)
+        if run.ok:
+            print(f"  {format_hm(run.result.total_s)}, took {format_dhms(run.outcome.elapsed_s)}")
+        else:
+            print(f"  failed ({run.status}). {run.error_text()}")
+        results.append((name, description, run))
+        if run.outcome.cancelled:
+            print("Cancelled; the remaining copies weren't sliced.")
+            break
+
+    _print_comparison(results)
+    print(f"\nTest copies, result.json files and log.txt are in {job.root}")
+    return 0 if all(run.ok for _, _, run in results) else 1
+
+
+def _print_comparison(results: list[tuple[str, str, bambu_cli.SliceRun]]) -> None:
+    done = [(name, description, run) for name, description, run in results if run.ok]
+    baseline = next((run.result for name, _, run in done if name == "V0"), None)
+    print("\nResults (V0 first, then fastest first)")
+    if baseline is None:
+        print("  The baseline V0 didn't slice, so nothing can be compared.")
+        return
+    others = sorted((item for item in done if item[0] != "V0"), key=lambda item: item[2].result.total_s)
+    ordered = [item for item in done if item[0] == "V0"] + others
+    rows = []
+    for name, description, run in ordered:
+        result = run.result
+        is_base = name == "V0"
+        overhang = (result.feature_times or {}).get("Overhang wall")
+        rows.append(
+            (
+                name,
+                _cut(description, 46),
+                format_hm(result.total_s),
+                "" if is_base else format_signed_hm(result.total_s - baseline.total_s),
+                "" if is_base else f"{(result.total_s - baseline.total_s) / baseline.total_s * 100:+.1f}%",
+                format_grams(result.weight_g) if result.weight_g is not None else "-",
+                ""
+                if is_base or result.weight_g is None or baseline.weight_g is None
+                else format_signed_grams(result.weight_g - baseline.weight_g),
+                format_hms(overhang) if overhang is not None else "-",
+            )
+        )
+    _print_table(("Variant", "Changes", "Time", "vs V0", "", "Filament", "vs V0", "Overhang wall"), rows, indent="  ")
+    for name, _, run in results:
+        if not run.ok:
+            print(f"  {name}: failed. {run.error_text()}")
+
+    # Where the time goes: one column per variant, features sorted by the baseline's time.
+    features: dict[str, float] = {}
+    for _, _, run in ordered:
+        for feature, seconds in (run.result.feature_times or {}).items():
+            features[feature] = max(features.get(feature, 0.0), seconds)
+    base_times = baseline.feature_times or {}
+    names = sorted(features, key=lambda feature: (-base_times.get(feature, 0.0), -features[feature]))
+    if names:
+        print("\nWhere the time goes (h:mm:ss)")
+        header = ("Feature", *(name for name, _, _ in ordered))
+        table = [
+            (feature, *(format_hms((run.result.feature_times or {}).get(feature, 0.0)) for _, _, run in ordered))
+            for feature in names
+        ]
+        _print_table(header, table, indent="  ")
+
+
+def _line_change_text(change: variants.LineChange) -> str:
+    before = change.before.strip() if change.before is not None else "(new line)"
+    after = change.after.strip() if change.after is not None else "(line deleted)"
+    return f'object {change.object_id}: {before}  ->  {after}'
+
+
+def _ids(text: str) -> list[str]:
+    return [item.strip() for item in text.split(",") if item.strip()]
+
+
+# ---------------------------------------------------------------------------
+# slice
 
 
 def cmd_slice(args: argparse.Namespace) -> int:
@@ -264,17 +506,9 @@ def cmd_slice(args: argparse.Namespace) -> int:
         return _fail(str(exc))
 
     config = load_config()
-    if args.exe is not None:
-        studio = bambu_cli.bambu_studio_at(args.exe, "argument")
-        if studio is None:
-            return _fail(f"{args.exe} isn't an existing bambu-studio.exe.")
-    else:
-        studio = bambu_cli.find_bambu_studio(config.bambu_studio_path)
-        if studio is None:
-            return _fail(
-                "Bambu Studio wasn't found: not in config.json, not at the default path "
-                f"({bambu_cli.DEFAULT_EXE}) and not in the Windows uninstall entries. Pass its path with --exe."
-            )
+    studio = _find_studio(args.exe, config)
+    if isinstance(studio, int):
+        return studio
 
     timeout_minutes = args.timeout if args.timeout is not None else config.timeout_minutes
     job = start_job(project, jobs_root=args.jobs_dir)
@@ -293,7 +527,9 @@ def cmd_slice(args: argparse.Namespace) -> int:
         print(f"\nNote: the project holds sliced G-code ({', '.join(check.gcode_entries)}); Bambu Studio slices it again.")
 
     print(f"\nSlicing plate {args.plate} with Bambu Studio. A detailed plate can take several minutes.", flush=True)
-    run = _slice_with_progress(studio, job, args.plate, timeout_minutes * 60, args.allow_newer_file)
+    run = _slice_with_progress(
+        studio, job.input_copy, args.plate, job.run_dir("V0"), timeout_minutes * 60, args.allow_newer_file
+    )
     job.log(*run.log_lines())
     if run.ok and not args.keep_files:
         run.gcode_path.unlink(missing_ok=True)
@@ -307,8 +543,23 @@ def cmd_slice(args: argparse.Namespace) -> int:
     return 0
 
 
+def _find_studio(exe: Path | None, config) -> bambu_cli.BambuStudio | int:
+    if exe is not None:
+        studio = bambu_cli.bambu_studio_at(exe, "argument")
+        if studio is None:
+            return _fail(f"{exe} isn't an existing bambu-studio.exe.")
+        return studio
+    studio = bambu_cli.find_bambu_studio(config.bambu_studio_path)
+    if studio is None:
+        return _fail(
+            "Bambu Studio wasn't found: not in config.json, not at the default path "
+            f"({bambu_cli.DEFAULT_EXE}) and not in the Windows uninstall entries. Pass its path with --exe."
+        )
+    return studio
+
+
 def _slice_with_progress(
-    studio: bambu_cli.BambuStudio, job, plate: int, timeout_s: float, allow_newer_file: bool
+    studio: bambu_cli.BambuStudio, project: Path, plate: int, run_dir: Path, timeout_s: float, allow_newer_file: bool
 ) -> bambu_cli.SliceRun:
     """Slice in a worker thread, print the elapsed time now and then, and cancel on Ctrl+C."""
     cancel = threading.Event()
@@ -318,9 +569,9 @@ def _slice_with_progress(
         try:
             outcome["run"] = bambu_cli.slice_plate(
                 studio.path,
-                job.input_copy,
+                project,
                 plate,
-                job.run_dir("V0"),
+                run_dir,
                 timeout_s=timeout_s,
                 allow_newer_file=allow_newer_file,
                 cancel=cancel,
@@ -381,10 +632,48 @@ def _print_result(run: bambu_cli.SliceRun) -> None:
     print(f"\nWarnings: {result.warning or 'none'}")
 
 
+# ---------------------------------------------------------------------------
+# Shared helpers
+
+
+def _read(path: Path, plate_number: int) -> tuple[threemf.Project, threemf.Plate] | int:
+    if not path.is_file():
+        return _fail(f"File not found: {path}")
+    try:
+        project = threemf.read_project(path)
+        return project, project.plate(plate_number)
+    except threemf.ProjectError as exc:
+        return _fail(str(exc))
+
+
+def _in_use_text(values: tuple[str, ...]) -> str:
+    return " / ".join(values) if values else "? (nozzle unknown)"
+
+
+def _value_text(value: object) -> str:
+    """A setting value on one line, cut to VALUE_WIDTH characters."""
+    text = ",".join(str(item) for item in value) if isinstance(value, list) else str(value)
+    return _cut(text.replace("\r", "").replace("\n", "\\n"), VALUE_WIDTH)
+
+
+def _cut(text: str, width: int) -> str:
+    return text if len(text) <= width else text[: width - 3].rstrip() + "..."
+
+
+def _print_table(headers: tuple[str, ...], rows: list[tuple[str, ...]], indent: str = "    ") -> None:
+    widths = [max(len(row[column]) for row in (headers, *rows)) for column in range(len(headers))]
+    for row in (headers, *rows):
+        print(indent + "  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
+
+
 def _print_rows(rows: list[tuple[str, str]], indent: str = "  ") -> None:
     width = max(len(label) for label, _ in rows)
     for label, value in rows:
         print(f"{indent}{label:<{width}}  {value}".rstrip())
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}" + ("" if number == 1 else "s")
 
 
 def _fail(message: str) -> int:

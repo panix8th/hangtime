@@ -1,4 +1,11 @@
-from hangtime.core.formatting import format_dhms, format_grams, format_hm, format_signed_grams, format_signed_hm
+from hangtime.core.formatting import (
+    format_dhms,
+    format_grams,
+    format_hm,
+    format_hms,
+    format_signed_grams,
+    format_signed_hm,
+)
 
 
 def test_hours_and_minutes_round_like_bambu_studio():
@@ -19,6 +26,13 @@ def test_bambu_long_format():
     assert format_dhms(93784) == "1d 2h 3m 4s"
     assert format_dhms(2703) == "45m 3s"
     assert format_dhms(12.4) == "12s"
+
+
+def test_hours_minutes_seconds_for_tables():
+    assert format_hms(649.6) == "0:10:50"
+    assert format_hms(21136.9) == "5:52:17"
+    assert format_hms(0.4) == "0:00:00"
+    assert format_hms(-75) == "-0:01:15"
 
 
 def test_grams():

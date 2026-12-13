@@ -168,3 +168,34 @@ def make_project(path: Path, changes: dict[str, bytes | str | None] | None = Non
 def settings_with(**changes: object) -> str:
     """project_settings.config with some values changed."""
     return json.dumps({**SETTINGS, **changes}, indent=4)
+
+
+# Project values for every setting the rules read; none of them fires a rule.
+RULE_SETTINGS = {
+    "enable_overhang_speed": ["1", "1", "1", "1"],
+    "overhang_3_4_speed": ["30", "30", "30", "30"],
+    "overhang_4_4_speed": ["10", "10", "10", "10"],
+    "overhang_totally_speed": ["10", "10", "10", "10"],
+    "enable_support": "1",
+    "support_base_pattern_spacing": "2.5",
+    "support_interface_top_layers": "2",
+    "top_shell_layers": "5",
+    "top_shell_thickness": "1",
+    "ironing_type": "no ironing",
+    "brim_type": "auto_brim",
+    "brim_width": "5",
+    "inner_wall_speed": ["300", "300", "300", "300"],
+    "sparse_infill_speed": ["270", "270", "270", "270"],
+    "internal_solid_infill_speed": ["250", "250", "250", "250"],
+    "support_speed": ["150", "150", "150", "150"],
+}
+
+_CUBE_OVERRIDES = (
+    '    <metadata key="wall_loops" value="6"/>\n    <metadata key="overhang_2_4_speed" value="8,9,10,11"/>\n'
+)
+
+
+def model_settings_with(cube_overrides: dict[str, str]) -> str:
+    """model_settings.config with these object overrides for the cube instead of its own."""
+    lines = "".join(f'    <metadata key="{key}" value="{value}"/>\n' for key, value in cube_overrides.items())
+    return MODEL_SETTINGS_XML.replace(_CUBE_OVERRIDES, lines)
