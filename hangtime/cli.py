@@ -1,11 +1,15 @@
 r"""Hangtime's command line, for development and troubleshooting (no window).
 
+    python -m hangtime.cli info "<project>.3mf" [--plate N] [--key KEY] [--all]
     python -m hangtime.cli slice "<project>.3mf" [--plate N]
 
-Slices one plate of an unchanged project with your installed Bambu Studio and
-prints the print time, the filament weight and the time per feature, so they
-can be compared with what the Bambu Studio GUI shows. The file you name is
-never modified: Hangtime slices a copy inside a new job folder.
+`info` lists a project's plates and shows, for each object on one plate, the
+filament and nozzle it prints with and the effective value of its settings,
+with where each value comes from. `slice` slices one plate of an unchanged
+project with your installed Bambu Studio and prints the print time, the
+filament weight and the time per feature, so they can be compared with what
+the Bambu Studio GUI shows. The file you name is never modified: `info` only
+reads it, and `slice` works on a copy inside a new job folder.
 """
 
 from __future__ import annotations
@@ -24,6 +28,32 @@ from .core.jobs import start_job
 
 PROGRESS_EVERY_S = 30
 
+# The settings the rules in section 4 of the build prompt look at. `info` shows them for every
+# object, overridden or not. Milestone 3 takes them from the rules table in rules.py instead.
+RULE_KEYS = (
+    "layer_height",
+    "wall_loops",
+    "top_shell_layers",
+    "top_shell_thickness",
+    "sparse_infill_density",
+    "ironing_type",
+    "brim_width",
+    "enable_support",
+    "support_base_pattern_spacing",
+    "support_interface_top_layers",
+    "enable_overhang_speed",
+    "overhang_2_4_speed",
+    "overhang_3_4_speed",
+    "overhang_4_4_speed",
+    "overhang_totally_speed",
+    "outer_wall_speed",
+    "inner_wall_speed",
+    "sparse_infill_speed",
+    "internal_solid_infill_speed",
+    "support_speed",
+)
+VALUE_WIDTH = 40  # longer values (G-code snippets, long lists) are cut short in tables
+
 
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
@@ -36,6 +66,19 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m hangtime.cli", description="Hangtime's command line.")
     parser.add_argument("--version", action="version", version=f"Hangtime {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
+
+    info_cmd = commands.add_parser(
+        "info", help="show a project's plates, objects and effective settings (only reads the file)"
+    )
+    info_cmd.add_argument("project", type=Path, help="a Bambu Studio project .3mf")
+    info_cmd.add_argument("--plate", type=int, default=1, help="the plate to show in detail, starting at 1 (default: 1)")
+    info_cmd.add_argument(
+        "--key", action="append", default=[], metavar="KEY", help="also show this setting; repeat for more"
+    )
+    info_cmd.add_argument(
+        "--all", action="store_true", help="show every setting, not only overrides and the settings the rules use"
+    )
+    info_cmd.set_defaults(func=cmd_info)
 
     slice_cmd = commands.add_parser("slice", help="slice one plate of an unchanged project and print the results")
     slice_cmd.add_argument("project", type=Path, help="a Bambu Studio project .3mf")
@@ -55,6 +98,158 @@ def _parser() -> argparse.ArgumentParser:
     )
     slice_cmd.set_defaults(func=cmd_slice)
     return parser
+
+
+def cmd_info(args: argparse.Namespace) -> int:
+    path: Path = args.project
+    if not path.is_file():
+        return _fail(f"File not found: {path}")
+    try:
+        project = threemf.read_project(path)
+        plate = project.plate(args.plate)
+    except threemf.ProjectError as exc:
+        return _fail(str(exc))
+
+    _print_rows(
+        [
+            ("Project", str(path)),
+            ("Saved by", project.saved_by or "unknown"),
+            ("Printer", _value_text(project.settings.get("printer_settings_id", "unknown"))),
+            ("Process", _value_text(project.settings.get("print_settings_id", "unknown"))),
+        ]
+    )
+    if project.gcode_entries:
+        print(f"\nThe file holds sliced G-code ({', '.join(project.gcode_entries)}); Hangtime's test copies leave it out.")
+
+    print(f"\nPlates ({len(project.plates)})")
+    for item in project.plates:
+        print(f"  {_plate_line(project, item)}")
+
+    objects = project.plate_objects(plate)
+    print(f"\nPlate {plate.number} in detail: {_count(len(objects), 'object')}")
+    for obj in objects:
+        _print_object(project, plate, obj, args.key, args.all)
+    return 0
+
+
+def _plate_line(project: threemf.Project, plate: threemf.Plate) -> str:
+    objects = project.plate_objects(plate)
+    title = f"Plate {plate.number}" + (f' "{plate.name}"' if plate.name else "")
+    pieces = [f"{title}: " + (", ".join(f'"{obj.name}" (object {obj.id})' for obj in objects) or "no objects")]
+    filaments = sorted({number for obj in objects for number in obj.filaments()})
+    if filaments:
+        colours = ", ".join(f"{number} {project.filament_colour(number) or '(colour unknown)'}" for number in filaments)
+        pieces.append(("filament " if len(filaments) == 1 else "filaments ") + colours)
+    pieces.append(plate.thumbnail or "no picture")
+    return "; ".join(pieces)
+
+
+def _print_object(
+    project: threemf.Project, plate: threemf.Plate, obj: threemf.ModelObject, extra_keys: list[str], show_all: bool
+) -> None:
+    faces = f"{obj.face_count:,} faces, " if obj.face_count is not None else ""
+    print(f'\n  Object {obj.id} "{obj.name}" ({faces}{_count(len(obj.parts), "part")})')
+
+    rows = []
+    for variant in project.nozzle_variants(plate, obj):
+        colour = project.filament_colour(variant.filament) or "colour unknown"
+        if variant.index is None:
+            nozzle = f"nozzle unknown: {variant.problem}"
+        else:
+            nozzle = f"extruder {variant.extruder} ({variant.name}), entry {variant.index} of per-nozzle settings"
+        rows.append((f"Filament {variant.filament}", f"{colour} on {nozzle}"))
+
+    area = project.first_layer_area(plate, obj)
+    if area is None:
+        rows.append(("First layer", f"area unknown (no Metadata/plate_{plate.number}.json entry), treated as small"))
+    else:
+        rows.append(("First layer", f"{area:.2f} mm² touch the plate (Metadata/plate_{plate.number}.json)"))
+
+    # Section 3: Bambu ignores a profile that doesn't end at the object's height. Info only.
+    check = project.layer_profile(obj)
+    if check is None:
+        profile = "no variable layer height profile"
+    elif check.stale is None:
+        profile = f"profile {check.position} ends at {check.end_z:.2f} mm; the object's height couldn't be measured"
+    elif check.stale:
+        profile = (
+            f"profile {check.position} ends at {check.end_z:.2f} mm, but the object is {check.height:.2f} mm tall: "
+            "Bambu ignores the profile (info only)"
+        )
+    else:
+        profile = f"profile {check.position} ends at the object's height ({check.height:.2f} mm), so Bambu uses it"
+    rows.append(("Layer heights", profile))
+
+    for part in obj.parts:
+        overrides = part.overrides
+        detail = _count(len(overrides), "part override") if overrides else "no part overrides"
+        rows.append((f"Part {part.id}", f'"{part.name}" ({part.subtype}), {detail}'))
+    _print_rows(rows, indent="    ")
+
+    # Section 3: effective value = part override, else object override, else project.
+    keys = sorted(obj.overrides)
+    if show_all:
+        others = sorted(set(project.settings) - set(keys)) + list(extra_keys)
+    else:
+        others = [*RULE_KEYS, *extra_keys]
+    keys += [key for key in dict.fromkeys(others) if key not in keys]
+    print()
+    _print_table(
+        ("Setting", "In use", "From", "Project value", "All nozzle entries"),
+        [_setting_cells(project.effective(plate, obj, key)) for key in keys],
+    )
+
+    for part in obj.parts:
+        if part.overrides:
+            print(f"\n    Part {part.id} \"{part.name}\" overrides")
+            rows = []
+            for key in sorted(part.overrides):
+                own = _setting_cells(project.effective(plate, obj, key, part))
+                below = project.effective(plate, obj, key)
+                without = "not set" if below.source == "missing" else f"{_setting_cells(below)[1]} ({below.source})"
+                rows.append((own[0], own[1], own[2], without, own[4]))
+            _print_table(("Setting", "In use", "From", "Without the part override", "All nozzle entries"), rows)
+
+
+def _setting_cells(setting: threemf.Setting) -> tuple[str, str, str, str, str]:
+    """Setting, value in use, source, project value (when it differs in source), per-nozzle entries."""
+    if setting.source == "missing":
+        return (setting.key, "-", "not in this project", "", "")
+    if setting.per_variant:
+        in_use = _in_use_text(setting.values_in_use)
+    else:
+        in_use = _value_text(setting.raw)
+    if setting.source == "project":
+        project_value = ""
+    elif setting.project_raw is None:
+        project_value = "not set"
+    elif setting.per_variant:
+        project_value = _in_use_text(setting.project_values_in_use)
+    else:
+        project_value = _value_text(setting.project_raw)
+    entries = _value_text(",".join(setting.entries)) if setting.entries is not None else ""
+    return (setting.key, in_use, setting.source, project_value, entries)
+
+
+def _in_use_text(values: tuple[str, ...]) -> str:
+    return " / ".join(values) if values else "? (nozzle unknown)"
+
+
+def _value_text(value: object) -> str:
+    """A setting value on one line, cut to VALUE_WIDTH characters."""
+    text = ",".join(str(item) for item in value) if isinstance(value, list) else str(value)
+    text = text.replace("\r", "").replace("\n", "\\n")
+    return text if len(text) <= VALUE_WIDTH else text[: VALUE_WIDTH - 3].rstrip() + "..."
+
+
+def _print_table(headers: tuple[str, ...], rows: list[tuple[str, ...]], indent: str = "    ") -> None:
+    widths = [max(len(row[column]) for row in (headers, *rows)) for column in range(len(headers))]
+    for row in (headers, *rows):
+        print(indent + "  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}" + ("" if number == 1 else "s")
 
 
 def cmd_slice(args: argparse.Namespace) -> int:
@@ -186,10 +381,10 @@ def _print_result(run: bambu_cli.SliceRun) -> None:
     print(f"\nWarnings: {result.warning or 'none'}")
 
 
-def _print_rows(rows: list[tuple[str, str]]) -> None:
+def _print_rows(rows: list[tuple[str, str]], indent: str = "  ") -> None:
     width = max(len(label) for label, _ in rows)
     for label, value in rows:
-        print(f"  {label:<{width}}  {value}")
+        print(f"{indent}{label:<{width}}  {value}".rstrip())
 
 
 def _fail(message: str) -> int:
