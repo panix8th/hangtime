@@ -126,6 +126,33 @@ def _check_entries(entries: list[zipfile.ZipInfo], file_name: str) -> None:
         )
 
 
+MAX_THUMBNAIL_BYTES = 8 * 1024**2
+
+
+def read_thumbnails(project: "Project") -> dict[int, bytes]:
+    """The plate pictures (Metadata/plate_N.png) by plate number (section 5, step 1).
+
+    They are read into memory only, never written anywhere; a missing,
+    oversized or unreadable picture is simply left out."""
+    wanted = {plate.thumbnail: plate.number for plate in project.plates if plate.thumbnail}
+    pictures: dict[int, bytes] = {}
+    if not wanted:
+        return pictures
+    try:
+        with zipfile.ZipFile(project.path) as archive:
+            for info in archive.infolist():
+                number = wanted.get(info.filename)
+                if number is None or info.file_size > MAX_THUMBNAIL_BYTES:
+                    continue
+                try:
+                    pictures[number] = archive.read(info)
+                except (zipfile.BadZipFile, OSError, RuntimeError):
+                    continue
+    except (zipfile.BadZipFile, OSError):
+        return {}
+    return pictures
+
+
 def _read_entry(archive: zipfile.ZipFile, info: zipfile.ZipInfo, file_name: str) -> bytes:
     if info.file_size > MAX_METADATA_BYTES:
         raise ProjectError(f"{info.filename} in {file_name} is {info.file_size / 1024**2:.0f} MB; that's too big to read.")

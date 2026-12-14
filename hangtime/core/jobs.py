@@ -14,6 +14,7 @@ batch.py slices the copies through a queue; cache.py keeps results between jobs.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
 import threading
@@ -69,6 +70,16 @@ class Job:
         with self._lock, open(self.log_path, "a", encoding="utf-8", newline="\n") as handle:
             for line in lines:
                 handle.write(f"[{stamp}] {line}\n")
+
+
+def file_sha256(path: Path, chunk: int = 1 << 20) -> str:
+    """The SHA-256 of a file, read in chunks. The window compares the job's copy with the file
+    as it was opened, so a file changed on disk in between is noticed."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while block := handle.read(chunk):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def start_job(source: Path, jobs_root: Path | None = None, now: datetime | None = None) -> Job:

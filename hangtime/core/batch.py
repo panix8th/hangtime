@@ -135,7 +135,9 @@ class BatchRunner:
 
     # --- control ---------------------------------------------------------
 
-    def start(self, items: Sequence[BatchItem]) -> None:
+    def start(self, items: Sequence[BatchItem], submit: Callable[[Callable[[], None]], object] | None = None) -> None:
+        """Queue every item. submit(job) runs a job on a pool of `parallel` threads; without it a
+        ThreadPoolExecutor of that size is used. The window passes a QThreadPool's start (section 6)."""
         if self._started:
             raise RuntimeError("a BatchRunner runs only once")
         names = [item.name for item in items]
@@ -148,6 +150,10 @@ class BatchRunner:
         self.job.log(f"queue: {len(self.items)} copies of plate {self.plate}, {self.parallel} at a time, {cache}")
         if not self.items:
             self._finish()
+            return
+        if submit is not None:
+            for item in self.items:
+                submit(lambda item=item: self._work(item))
             return
         pool = ThreadPoolExecutor(max_workers=self.parallel, thread_name_prefix="hangtime-slice")
         for item in self.items:
