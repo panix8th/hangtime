@@ -9,7 +9,7 @@ One job folder per analysis, under %LOCALAPPDATA%\Hangtime\jobs\:
         report.json
         log.txt
 
-The queue, parallel slices and the cache arrive in milestone 4.
+batch.py slices the copies through a queue; cache.py keeps results between jobs.
 """
 
 from __future__ import annotations
@@ -49,6 +49,10 @@ class Job:
     @property
     def log_path(self) -> Path:
         return self.root / "log.txt"
+
+    @property
+    def report_path(self) -> Path:
+        return self.root / "report.json"
 
     def run_dir(self, variant: str) -> Path:
         return self.root / "runs" / variant

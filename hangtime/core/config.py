@@ -26,6 +26,10 @@ def default_jobs_dir() -> Path:
     return app_data_dir() / "jobs"
 
 
+def default_cache_dir() -> Path:
+    return app_data_dir() / "cache"
+
+
 @dataclass
 class Config:
     bambu_studio_path: str | None = None

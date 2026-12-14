@@ -4,16 +4,19 @@ r"""Hangtime's command line, for development and troubleshooting (no window).
     python -m hangtime.cli analyze "<project>.3mf" [--plate N] [--no-fit-safe]
     python -m hangtime.cli measure "<project>.3mf" [--plate N] [--tick IDS] [--untick IDS]
                                    [--variants NAMES] [--reference OTHER.3mf]
+                                   [--parallel N] [--no-cache]
     python -m hangtime.cli slice "<project>.3mf" [--plate N]
+    python -m hangtime.cli clear-cache
 
 `info` lists a project's plates and shows, for each object on one plate, the
 filament and nozzle it prints with and the effective value of its settings,
 with where each value comes from. `analyze` runs the rules on one plate and
 lists the suggestions. `measure` writes the test copies (V0 unchanged, one per
-ticked suggestion, and Vall), slices them one after another and compares the
-times. `slice` slices one plate of an unchanged project. The file you name is
-never modified: `info` and `analyze` only read it, `measure` and `slice` work
-on a copy inside a new job folder.
+ticked suggestion, and Vall), slices them through a queue, reusing cached
+results, and compares the times. `slice` slices one plate of an unchanged
+project. `clear-cache` deletes the cached results. The file you name is never
+modified: `info` and `analyze` only read it, `measure` and `slice` work on a
+copy inside a new job folder.
 """
 
 from __future__ import annotations
@@ -26,8 +29,9 @@ import time
 from pathlib import Path
 
 from . import __version__
-from .core import bambu_cli, rules, threemf, variants
-from .core.config import load_config
+from .core import bambu_cli, batch, rules, threemf, variants
+from .core.cache import ResultCache
+from .core.config import default_cache_dir, load_config
 from .core.formatting import (
     format_dhms,
     format_grams,
@@ -72,7 +76,7 @@ def _parser() -> argparse.ArgumentParser:
     analyze_cmd.set_defaults(func=cmd_analyze)
 
     measure_cmd = commands.add_parser(
-        "measure", help="write test copies for one plate, slice them one after another and compare the times"
+        "measure", help="write test copies for one plate, slice them through a queue and compare the times"
     )
     _add_project_arguments(measure_cmd)
     _add_fit_safe_argument(measure_cmd)
@@ -82,6 +86,17 @@ def _parser() -> argparse.ArgumentParser:
         "--variants", metavar="NAMES", help="slice only these besides V0, e.g. Vall or V1,V3 (default: all)"
     )
     measure_cmd.add_argument("--reference", type=Path, help="also slice this project file's plate, for comparison")
+    measure_cmd.add_argument(
+        "--parallel",
+        type=int,
+        choices=range(batch.MIN_PARALLEL, batch.MAX_PARALLEL + 1),
+        metavar="N",
+        help="slice up to N copies at once, 1 to 4 (default: parallel_slices in config.json, else 2)",
+    )
+    measure_cmd.add_argument(
+        "--no-cache", action="store_true", help="slice every copy, even one whose result is cached"
+    )
+    _add_cache_argument(measure_cmd)
     _add_slicer_arguments(measure_cmd)
     measure_cmd.set_defaults(func=cmd_measure)
 
@@ -89,7 +104,17 @@ def _parser() -> argparse.ArgumentParser:
     _add_project_arguments(slice_cmd)
     _add_slicer_arguments(slice_cmd)
     slice_cmd.set_defaults(func=cmd_slice)
+
+    clear_cmd = commands.add_parser("clear-cache", help="delete every cached slice result")
+    _add_cache_argument(clear_cmd)
+    clear_cmd.set_defaults(func=cmd_clear_cache)
     return parser
+
+
+def _add_cache_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--cache-dir", type=Path, help=r"the folder of cached results (default: %%LOCALAPPDATA%%\Hangtime\cache)"
+    )
 
 
 def _add_project_arguments(parser: argparse.ArgumentParser, plate_help: str = "the plate") -> None:
@@ -383,7 +408,7 @@ def cmd_measure(args: argparse.Namespace) -> int:
     _print_analysis(analysis)
 
     print("\nTest copies")
-    files: list[tuple[str, str, Path]] = []
+    items: list[batch.BatchItem] = []
     for plan in plans:
         try:
             written = variants.write_variant(
@@ -400,81 +425,151 @@ def cmd_measure(args: argparse.Namespace) -> int:
             print(f"      {_line_change_text(change)}")
         if written.dropped_entries:
             print(f"      left out stale G-code: {', '.join(written.dropped_entries)}")
-        files.append((plan.name, plan.description, written.path))
+        items.append(batch.BatchItem(plan.name, plan.description, written.path, written.changes))
     if args.reference is not None:
         copy = job.variant_path("reference")
         shutil.copyfile(args.reference, copy)
         job.log(f"reference: copied {args.reference.absolute()} to {copy}")
         print(f"  reference: {args.reference.name} (a copy, sliced as it is)")
-        files.append(("reference", args.reference.name, copy))
+        items.append(batch.BatchItem("reference", args.reference.name, copy, changes=None))
 
-    timeout_s = (args.timeout if args.timeout is not None else config.timeout_minutes) * 60
-    results: list[tuple[str, str, bambu_cli.SliceRun]] = []
-    for number, (name, description, file) in enumerate(files, 1):
-        print(f"\nSlicing {name} ({number} of {len(files)}), plate {plate.number}...", flush=True)
-        run = _slice_with_progress(studio, file, plate.number, job.run_dir(name), timeout_s, args.allow_newer_file)
-        job.log(f"{name}:", *run.log_lines())
-        if run.ok and not args.keep_files and run.gcode_path is not None:
-            run.gcode_path.unlink(missing_ok=True)
-        if run.ok:
-            print(f"  {format_hm(run.result.total_s)}, took {format_dhms(run.outcome.elapsed_s)}")
+    cache = None if args.no_cache else ResultCache((args.cache_dir or default_cache_dir()).absolute())
+    status = _StatusPrinter(width=max(len(item.name) for item in items))
+    runner = batch.BatchRunner(
+        studio.path,
+        job,
+        plate.number,
+        parallel=args.parallel if args.parallel is not None else config.parallel_slices,
+        timeout_s=(args.timeout if args.timeout is not None else config.timeout_minutes) * 60,
+        allow_newer_file=args.allow_newer_file,
+        keep_files=args.keep_files or config.keep_debug_files,
+        cache=cache,
+        on_change=status.changed,
+    )
+    copies = f"{len(items)} {'copy' if len(items) == 1 else 'copies'}"
+    where = f"cached results in {cache.root}" if cache is not None else "without the cache"
+    print(f"\nSlicing {copies} of plate {plate.number}, {runner.parallel} at a time ({where})...", flush=True)
+    runner.start(items)
+    _wait_for(runner, status)
+
+    _print_comparison(items)
+    batch.write_report(
+        job.report_path,
+        items,
+        project=str(path.absolute()),
+        plate=plate.number,
+        fit_safe=args.fit_safe,
+        bambu_studio={"path": str(studio.path), "version": studio.version},
+        parallel_slices=runner.parallel,
+        cancelled=runner.cancelled,
+    )
+    print(f"\nTest copies, result.json files, report.json and log.txt are in {job.root}")
+    return 0 if all(item.status == batch.DONE for item in items) else 1
+
+
+class _StatusPrinter:
+    """One line per status change. Called from the slicing threads, so printing takes a lock."""
+
+    def __init__(self, width: int) -> None:
+        self.width = width
+        self._lock = threading.Lock()
+
+    def changed(self, item: batch.BatchItem) -> None:
+        if item.status == batch.SLICING:
+            text = "slicing"
+        elif item.status == batch.DONE and item.result is not None:
+            total = format_hm(item.result.total_s)
+            text = f"{total}, cached" if item.cached else f"{total}, took {format_dhms(item.elapsed_s or 0.0)}"
+        elif item.status == batch.FAILED:
+            text = f"failed. {item.error_text()}"
+        elif item.status == batch.CANCELLED:
+            text = "cancelled"
         else:
-            print(f"  failed ({run.status}). {run.error_text()}")
-        results.append((name, description, run))
-        if run.outcome.cancelled:
-            print("Cancelled; the remaining copies weren't sliced.")
-            break
+            return
+        self._print(f"  {item.name:<{self.width}}  {text}")
 
-    _print_comparison(results)
-    print(f"\nTest copies, result.json files and log.txt are in {job.root}")
-    return 0 if all(run.ok for _, _, run in results) else 1
+    def progress(self, items: list[batch.BatchItem]) -> None:
+        running = [f"{item.name} {format_dhms(item.elapsed_s or 0.0)}" for item in items if item.status == batch.SLICING]
+        if running:
+            self._print(f"  still slicing: {', '.join(running)}")
+
+    def _print(self, line: str) -> None:
+        with self._lock:
+            print(line, flush=True)
 
 
-def _print_comparison(results: list[tuple[str, str, bambu_cli.SliceRun]]) -> None:
-    done = [(name, description, run) for name, description, run in results if run.ok]
-    baseline = next((run.result for name, _, run in done if name == "V0"), None)
+def _wait_for(runner: batch.BatchRunner, status: _StatusPrinter) -> None:
+    """Wait for the queue and report progress now and then. Ctrl+C cancels every slice."""
+    next_report = time.monotonic() + PROGRESS_EVERY_S
+    while True:
+        try:
+            if runner.wait(1):  # short waits keep Ctrl+C responsive on Windows
+                return
+            if time.monotonic() >= next_report:
+                status.progress(runner.items)
+                next_report += PROGRESS_EVERY_S
+        except KeyboardInterrupt:
+            if not runner.cancelled:
+                print("\nCancelling: stopping Bambu Studio...", flush=True)
+                runner.cancel()
+
+
+def _print_comparison(items: list[batch.BatchItem]) -> None:
+    done = [item for item in items if item.result is not None]
+    base = next((item for item in done if item.name == "V0"), None)
     print("\nResults (V0 first, then fastest first)")
-    if baseline is None:
+    if base is None:
         print("  The baseline V0 didn't slice, so nothing can be compared.")
-        return
-    others = sorted((item for item in done if item[0] != "V0"), key=lambda item: item[2].result.total_s)
-    ordered = [item for item in done if item[0] == "V0"] + others
-    rows = []
-    for name, description, run in ordered:
-        result = run.result
-        is_base = name == "V0"
-        overhang = (result.feature_times or {}).get("Overhang wall")
-        rows.append(
-            (
-                name,
-                _cut(description, 46),
-                format_hm(result.total_s),
-                "" if is_base else format_signed_hm(result.total_s - baseline.total_s),
-                "" if is_base else f"{(result.total_s - baseline.total_s) / baseline.total_s * 100:+.1f}%",
-                format_grams(result.weight_g) if result.weight_g is not None else "-",
-                ""
-                if is_base or result.weight_g is None or baseline.weight_g is None
-                else format_signed_grams(result.weight_g - baseline.weight_g),
-                format_hms(overhang) if overhang is not None else "-",
+    else:
+        baseline = base.result
+        ordered = [base, *sorted((item for item in done if item is not base), key=lambda item: item.result.total_s)]
+        rows = []
+        for item in ordered:
+            result = item.result
+            is_base = item is base
+            overhang = (result.feature_times or {}).get("Overhang wall")
+            notes = (["cached"] if item.cached else []) + ([_count(len(item.warnings), "warning")] if item.warnings else [])
+            rows.append(
+                (
+                    item.name,
+                    _cut(item.description, 42),
+                    format_hm(result.total_s),
+                    "" if is_base else format_signed_hm(result.total_s - baseline.total_s),
+                    "" if is_base else f"{(result.total_s - baseline.total_s) / baseline.total_s * 100:+.1f}%",
+                    format_grams(result.weight_g) if result.weight_g is not None else "-",
+                    ""
+                    if is_base or result.weight_g is None or baseline.weight_g is None
+                    else format_signed_grams(result.weight_g - baseline.weight_g),
+                    format_hms(overhang) if overhang is not None else "-",
+                    ", ".join(notes),
+                )
             )
+        _print_table(
+            ("Variant", "Changes", "Time", "vs V0", "", "Filament", "vs V0", "Overhang wall", "Status"), rows, indent="  "
         )
-    _print_table(("Variant", "Changes", "Time", "vs V0", "", "Filament", "vs V0", "Overhang wall"), rows, indent="  ")
-    for name, _, run in results:
-        if not run.ok:
-            print(f"  {name}: failed. {run.error_text()}")
+        for item in ordered:
+            for warning in item.warnings:
+                print(f"  {item.name}: warning: {warning}")
+    for item in items:
+        if item.status == batch.CANCELLED:
+            print(f"  {item.name}: cancelled")
+        elif item.status != batch.DONE:
+            print(f"  {item.name}: failed. {item.error_text()}")
+    if base is None:
+        return
 
     # Where the time goes: one column per variant, features sorted by the baseline's time.
     features: dict[str, float] = {}
-    for _, _, run in ordered:
-        for feature, seconds in (run.result.feature_times or {}).items():
+    for item in ordered:
+        for feature, seconds in (item.result.feature_times or {}).items():
             features[feature] = max(features.get(feature, 0.0), seconds)
     base_times = baseline.feature_times or {}
     names = sorted(features, key=lambda feature: (-base_times.get(feature, 0.0), -features[feature]))
     if names:
         print("\nWhere the time goes (h:mm:ss)")
-        header = ("Feature", *(name for name, _, _ in ordered))
+        header = ("Feature", *(item.name for item in ordered))
         table = [
-            (feature, *(format_hms((run.result.feature_times or {}).get(feature, 0.0)) for _, _, run in ordered))
+            (feature, *(format_hms((item.result.feature_times or {}).get(feature, 0.0)) for item in ordered))
             for feature in names
         ]
         _print_table(header, table, indent="  ")
@@ -540,6 +635,20 @@ def cmd_slice(args: argparse.Namespace) -> int:
         return 1
     _print_result(run)
     print(f"\nresult.json and log.txt are in {job.root}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# clear-cache
+
+
+def cmd_clear_cache(args: argparse.Namespace) -> int:
+    cache = ResultCache((args.cache_dir or default_cache_dir()).absolute())
+    try:
+        count = cache.clear()
+    except OSError as exc:
+        return _fail(f"The cache couldn't be cleared: {exc}")
+    print(f"Deleted {_count(count, 'cached result')} from {cache.root}.")
     return 0
 
 
