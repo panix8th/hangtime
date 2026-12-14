@@ -13,12 +13,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import hashlib  # noqa: E402
 import json  # noqa: E402
 import time  # noqa: E402
+import zipfile  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 import pytest  # noqa: E402
 from PySide6.QtCore import QMimeData, QUrl  # noqa: E402
 from PySide6.QtGui import QFont  # noqa: E402
-from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
 from synthetic_3mf import RULE_SETTINGS, make_project, settings_with  # noqa: E402
 from test_batch import FakeSlicer, result_json  # noqa: E402
 
@@ -26,6 +27,7 @@ from hangtime.core import batch, rules, threemf  # noqa: E402
 from hangtime.core.bambu_cli import SliceResult  # noqa: E402
 from hangtime.core.batch import BatchItem  # noqa: E402
 from hangtime.core.config import Config, load_config, save_config  # noqa: E402
+from hangtime.core.export import sliced_path  # noqa: E402
 from hangtime.core.threemf import PROJECT_SETTINGS, read_project, read_thumbnails  # noqa: E402
 from hangtime.ui import theme  # noqa: E402
 from hangtime.ui.main_window import MainWindow  # noqa: E402
@@ -378,6 +380,118 @@ def test_error_minus_24_offers_allow_newer_file(app, window_factory, project_fil
     measure_and_wait(app, window)
     assert [item.name for item in window.measurement.newer_file_failures()] == ["V0"]
     assert asked and "--allow-newer-file" in asked[0]
+
+
+# ---------------------------------------------------------------------------
+# Export (section 6, item 7)
+
+
+class SlicerForExport(FakeSlicer):
+    """The batch tests' fake slicer, plus the sliced 3MF that --export-3mf writes into the run folder."""
+
+    def __call__(self, exe, project, plate, run_dir, *, export_3mf_name=None, **kwargs):
+        run = super().__call__(exe, project, plate, run_dir, **kwargs)
+        if export_3mf_name and run.ok:
+            with zipfile.ZipFile(Path(run_dir) / export_3mf_name, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(f"Metadata/plate_{plate}.gcode", "; G-code\n")
+        return run
+
+
+def measured_window(app, window_factory, project_file, slicer=None) -> MainWindow:
+    window = window_factory(slicer)
+    open_and_wait(app, window, project_file)
+    measure_and_wait(app, window)
+    return window
+
+
+def save_as(monkeypatch, path: Path, seen: list | None = None) -> None:
+    def dialog(parent, caption, directory, *args, **kwargs):
+        if seen is not None:
+            seen.append(directory)
+        return str(path), ""
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", dialog)
+
+
+def test_export_saves_the_measured_copy_and_the_sliced_file(app, window_factory, project_file, monkeypatch):
+    slicer = SlicerForExport(slice_results())
+    window = measured_window(app, window_factory, project_file, slicer)
+    assert window.results.selected_variant() == "Vall"  # the fastest copy is selected
+    assert window.export_button.isEnabled() and "Vall" in window.export_note.text()
+    before = sha256(project_file)
+
+    target = project_file.parent / "Test project - faster plate 1.3mf"
+    suggested: list[str] = []
+    save_as(monkeypatch, target, suggested)
+    window.sliced_check.setChecked(True)
+    window.export_selected()
+    wait_until(app, lambda: not window._exporting)
+
+    assert suggested == [str(target)]  # section 6: "<original name> - faster plate N.3mf" next to the original
+    vall = next(item for item in window.measurement.items if item.name == "Vall")
+    assert target.read_bytes() == vall.path.read_bytes()  # what was measured is what gets printed
+    with zipfile.ZipFile(sliced_path(target)) as archive:
+        assert "Metadata/plate_1.gcode" in archive.namelist()
+    assert slicer.calls[-1] == "Vall"
+    assert "as measured" in window.export_result.text()
+    assert sha256(project_file) == before
+    log = window.measurement.job.log_path.read_text(encoding="utf-8")
+    assert f"exported Vall to {target}" in log
+    assert f"saved the sliced file {sliced_path(target)}" in log
+
+
+def test_v0_cant_be_exported(app, window_factory, project_file):
+    window = measured_window(app, window_factory, project_file)
+    window.results.selectRow(0)
+    assert window.results.selected_variant() == "V0"
+    assert not window.export_button.isEnabled() and not window.export_action.isEnabled()
+    assert "nothing to export" in window.export_note.text()
+
+
+def test_export_never_writes_the_opened_file_and_asks_before_replacing(app, window_factory, project_file, monkeypatch, tmp_path):
+    window = measured_window(app, window_factory, project_file)
+    before = sha256(project_file)
+    warnings: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, text, *a, **k: warnings.append(text))
+    save_as(monkeypatch, Path(str(project_file).upper()))
+    window.export_selected()
+    assert "never writes over it" in warnings[0] and not window._exporting
+    assert sha256(project_file) == before
+
+    other = tmp_path / "other.3mf"
+    other.write_bytes(b"keep me")
+    asked: list[str] = []
+    monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text, *a, **k: asked.append(text) or QMessageBox.StandardButton.No)
+    save_as(monkeypatch, other)
+    window.export_selected()
+    assert "already exists" in asked[0] and not window._exporting
+    assert other.read_bytes() == b"keep me"
+
+
+def test_the_extra_slice_can_be_cancelled_and_stops_when_closing(app, window_factory, project_file, monkeypatch, tmp_path):
+    slicer = SlicerForExport(slice_results())
+    window = measured_window(app, window_factory, project_file, slicer)
+    slicer.block = True  # from now on a slice runs until it's cancelled
+    window.sliced_check.setChecked(True)
+
+    first = tmp_path / "first.3mf"
+    save_as(monkeypatch, first)
+    window.export_selected()
+    wait_until(app, lambda: slicer.running > 0)
+    assert not window.export_cancel_button.isHidden()
+    assert not window.export_button.isEnabled() and not window.open_button.isEnabled()  # locked while exporting
+    window.cancel_export()
+    wait_until(app, lambda: not window._exporting)
+    assert first.is_file() and not sliced_path(first).exists()  # the project is saved before the extra slice
+    assert "cancelled" in window.export_result.text()
+
+    second = tmp_path / "second.3mf"
+    save_as(monkeypatch, second)
+    window.export_selected()
+    wait_until(app, lambda: slicer.running > 0)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    assert window.close()
+    assert slicer.running == 0 and not sliced_path(second).exists()
 
 
 def test_dropped_files_must_be_one_local_3mf(tmp_path):

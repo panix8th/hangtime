@@ -6,21 +6,24 @@
 4. Results
 5. Where the time goes
 6. Changes of the selected variant
+7. Export of the selected variant
 
-Reading, analysing, writing copies and slicing run in background threads; the
-window changes only in the GUI thread, through Qt signals (tasks.py).
+Reading, analysing, writing copies, slicing and exporting run in background
+threads; the window changes only in the GUI thread, through Qt signals (tasks.py).
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from html import escape
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QMimeData, Qt, QThreadPool, QTimer, QUrl
 from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QDragEnterEvent, QDropEvent, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -34,10 +37,11 @@ from PySide6.QtWidgets import (
 )
 
 from ..core import batch, rules
-from ..core.bambu_cli import DEFAULT_EXE, BambuStudio, bambu_studio_at, find_bambu_studio
+from ..core.bambu_cli import DEFAULT_EXE, BambuStudio, SliceRun, bambu_studio_at, find_bambu_studio, slice_plate
 from ..core.batch import BatchItem
 from ..core.cache import ResultCache
 from ..core.config import Config, default_cache_dir, load_config, save_config
+from ..core.export import ExportError, default_export_name, export_project, export_sliced, same_file, sliced_path
 from ..core.formatting import format_hm, format_hms, format_signed_hm
 from ..core.jobs import file_sha256
 from ..core.threemf import Project, read_project, read_thumbnails
@@ -47,7 +51,7 @@ from .plates import PlatesPanel
 from .results import ChangesView, ResultsTable, ordered
 from .settings_dialog import AboutDialog, SettingsDialog
 from .suggestions import SuggestionsPanel
-from .tasks import Task
+from .tasks import Task, error_text
 from .time_chart import TimeChart
 from .widgets import Header, Section, secondary_label
 
@@ -61,6 +65,27 @@ class LoadedProject:
     sha256: str  # when it was opened; the job's copy must match it
     project: Project
     thumbnails: dict[int, bytes]
+
+
+@dataclass(frozen=True)
+class ExportOutcome:
+    variant: str
+    target: Path  # the saved project
+    sliced: Path | None  # where the sliced file was to go; None when it wasn't asked for
+    measured_s: float  # the variant's measured print time
+    run: SliceRun | None = None  # the extra slice for the sliced file
+    cancelled: bool = False  # the sliced file was cancelled; the project is saved
+    error: str = ""  # why the sliced file wasn't saved
+
+
+def sliced_time_text(sliced_s: float | None, measured_s: float) -> str:
+    """The sliced file's print time against the measured one (section 7: within 1%)."""
+    if sliced_s is None:
+        return "Bambu Studio reported no print time for it."
+    difference = sliced_s - measured_s
+    if abs(difference) <= 0.01 * measured_s:
+        return f"{format_hm(sliced_s)}, as measured."
+    return f"{format_hm(sliced_s)}, which differs from the measured {format_hm(measured_s)} by {format_signed_hm(difference)}."
 
 
 def load_project_file(path: Path) -> LoadedProject:
@@ -116,6 +141,10 @@ class MainWindow(QMainWindow):
         self._analysis_generation = 0
         self._analysis_wanted: tuple[int, bool, dict | None] | None = None
         self._settings_dialog: SettingsDialog | None = None
+        self._export_task: Task | None = None
+        self._exporting = False  # until the window has heard how the export ended
+        self._export_slices = False  # the running export also saves the sliced file
+        self._export_folder: Path | None = None
         self._closing = False  # once set, late results update nothing and open no dialog
 
         self.setWindowTitle("Hangtime")
@@ -139,6 +168,11 @@ class MainWindow(QMainWindow):
         self.open_action.triggered.connect(self.choose_file)
         file_menu.addAction(self.open_action)
         self.recent_menu = file_menu.addMenu("Open &recent")
+        self.export_action = QAction("&Export...", self)
+        self.export_action.setShortcut(QKeySequence("Ctrl+E"))
+        self.export_action.setEnabled(False)
+        self.export_action.triggered.connect(self.export_selected)
+        file_menu.addAction(self.export_action)
         file_menu.addSeparator()
         settings_action = QAction("&Settings...", self)
         settings_action.setShortcut(QKeySequence("Ctrl+,"))
@@ -229,6 +263,36 @@ class MainWindow(QMainWindow):
         self.changes_section.body.addWidget(self.changes)
         column.addWidget(self.changes_section)
 
+        # 7. Export
+        self.export_section = Section("Export")
+        self.export_folder_button = QPushButton("Open folder")
+        self.export_folder_button.setToolTip("The folder with the exported file.")
+        self.export_folder_button.clicked.connect(self._open_export_folder)
+        self.export_section.add_title_widget(self.export_folder_button)
+        self.export_note = secondary_label("", wrap=True)
+        self.export_section.body.addWidget(self.export_note)
+        row = QHBoxLayout()
+        self.sliced_check = QCheckBox("Also save sliced file")
+        self.sliced_check.setToolTip(
+            "Slices the plate once more with Bambu Studio and saves the sliced file (.gcode.3mf) next to the project."
+        )
+        row.addWidget(self.sliced_check)
+        row.addStretch(1)
+        self.export_cancel_button = QPushButton("Cancel")
+        self.export_cancel_button.clicked.connect(self.cancel_export)
+        row.addWidget(self.export_cancel_button)
+        self.export_button = QPushButton("Export...")
+        self.export_button.setObjectName("primary")
+        self.export_button.clicked.connect(self.export_selected)
+        row.addWidget(self.export_button)
+        self.export_section.body.addLayout(row)
+        self.export_result = QLabel()
+        self.export_result.setWordWrap(True)
+        self.export_result.setTextFormat(Qt.TextFormat.RichText)
+        self.export_result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.export_section.body.addWidget(self.export_result)
+        column.addWidget(self.export_section)
+
         column.addStretch(1)
         self.scroll.setWidget(content)
         self.setCentralWidget(self.scroll)
@@ -237,8 +301,11 @@ class MainWindow(QMainWindow):
         self._hide_results()
 
     def _hide_results(self) -> None:
-        for section in (self.results_section, self.chart_section, self.changes_section):
+        for section in (self.results_section, self.chart_section, self.changes_section, self.export_section):
             section.hide()
+        self.export_result.clear()
+        self.export_result.hide()
+        self.export_folder_button.hide()
 
     # ------------------------------------------------------------------------
     # Opening a file
@@ -252,8 +319,9 @@ class MainWindow(QMainWindow):
             self.open_file(Path(path))
 
     def open_file(self, path: Path) -> None:
-        if self._measuring():
-            QMessageBox.information(self, "Hangtime", "Measuring is running. Cancel it or let it finish, then open another file.")
+        if self._measuring() or self._exporting:
+            work = "Measuring" if self._measuring() else "An export"
+            QMessageBox.information(self, "Hangtime", f"{work} is running. Cancel it or let it finish, then open another file.")
             return
         if self._load_task is not None and not self._load_task.ended:
             return
@@ -519,6 +587,7 @@ class MainWindow(QMainWindow):
         else:
             self.chart_section.hide()
         self.changes_section.show()
+        self.export_section.show()
         self.results_note.setText(self._summary(items, measurement))
         self.statusBar().showMessage("Measuring cancelled." if measurement.cancelled else "Measuring finished.", 10000)
         best = next((item for item in ordered(items) if item.name != "V0" and item.result is not None), None)
@@ -597,6 +666,7 @@ class MainWindow(QMainWindow):
         item = next((item for item in self.measurement.items if item.name == name), None)
         names = {obj.id: obj.name for obj in self.loaded.project.objects.values()} if self.loaded else {}
         self.changes.show_item(item, names)
+        self._update_export()
 
     def _toggle_table(self, on: bool) -> None:
         self.chart.show_table(on)
@@ -605,6 +675,196 @@ class MainWindow(QMainWindow):
     def _open_job_folder(self) -> None:
         if self.measurement is not None and self.measurement.job is not None:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.measurement.job.root)))
+
+    # ------------------------------------------------------------------------
+    # Exporting (section 6, item 7)
+
+    def _export_candidate(self) -> tuple[BatchItem | None, str]:
+        """The selected variant when it can be exported; else None and the reason."""
+        measurement = self.measurement
+        if measurement is None or measurement.job is None or measurement.state not in ("finished", "cancelled"):
+            return None, "Measure first: a variant can be exported once it has been sliced."
+        name = self.results.selected_variant()
+        item = next((item for item in measurement.items if item.name == name), None)
+        if item is None:
+            return None, "Select a variant in the results table to export it."
+        if item.name == "V0":
+            return None, "V0 is the unchanged plate, so there's nothing to export. Select another variant in the results."
+        if item.status != batch.DONE or item.result is None or not item.result.total_s:
+            return None, f"{item.name} wasn't measured, so it can't be exported. Select a measured variant."
+        return item, ""
+
+    def _update_export(self) -> None:
+        item, reason = self._export_candidate()
+        if item is not None:
+            text = f"Saves {item.name} ({item.description}) as a project 3MF that opens in Bambu Studio"
+            base = next((i for i in self.measurement.items if i.name == "V0"), None)
+            if base is not None and base.result is not None and base.result.total_s:
+                delta = item.result.total_s - base.result.total_s
+                text += f": {format_hm(item.result.total_s)}, {format_signed_hm(delta)} against V0"
+            reason = text + ". The file you opened stays as it is."
+        self.export_note.setText(reason)
+        can = item is not None and not self._busy()
+        self.export_button.setEnabled(can)
+        self.export_action.setEnabled(can)
+        self.sliced_check.setEnabled(not self._exporting)
+        slicing = self._exporting and self._export_slices  # only the extra slice can be cancelled
+        self.export_cancel_button.setVisible(slicing)
+        self.export_cancel_button.setEnabled(slicing and self._export_task is not None and not self._export_task.cancelled)
+
+    def export_selected(self) -> None:
+        """Save As for the selected variant, then save it (and the sliced file) in the background."""
+        item, reason = self._export_candidate()
+        if item is None or self._busy():
+            if reason:
+                self.statusBar().showMessage(reason, 8000)
+            return
+        measurement = self.measurement
+        request, job = measurement.request, measurement.job
+        opened = request.source
+        folder = opened.parent if opened.parent.is_dir() else Path(self.config.last_folder or Path.home())
+        suggested = folder / default_export_name(opened, request.plate)
+        path_text, _ = QFileDialog.getSaveFileName(
+            self,
+            f"Export {item.name}",
+            str(suggested),
+            PROJECT_FILTER,
+            options=QFileDialog.Option.DontConfirmOverwrite,  # asked below, together with the sliced file
+        )
+        if not path_text:
+            return
+        target = Path(path_text).absolute()
+        if target.suffix.lower() != ".3mf":
+            target = target.with_name(target.name + ".3mf")
+        sliced = sliced_path(target) if self.sliced_check.isChecked() else None
+        if sliced is not None and same_file(sliced, target):
+            QMessageBox.warning(
+                self, "Export", f"{target.name} ends in .gcode.3mf, the sliced file's name. Choose a name ending in .3mf only."
+            )
+            return
+        for path in (target, sliced):
+            if path is not None and same_file(path, opened):
+                QMessageBox.warning(
+                    self, "Export", f"{path.name} is the file you opened. Hangtime never writes over it; choose another name."
+                )
+                return
+        existing = [path for path in (target, sliced) if path is not None and path.exists()]
+        if existing:
+            one = len(existing) == 1
+            names = "\n".join(path.name for path in existing)
+            answer = QMessageBox.question(
+                self,
+                "Export",
+                f"{'This file already exists' if one else 'These files already exist'} in {target.parent}:\n\n"
+                f"{names}\n\nReplace {'it' if one else 'them'}?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
+        plan = next(plan for plan in request.plans if plan.name == item.name)
+        timeout_s = self.config.timeout_minutes * 60
+        keep_files = self.config.keep_debug_files
+        slice_fn = self.slice_fn or slice_plate
+        measured_s = item.result.total_s
+
+        def work(task: Task) -> ExportOutcome:
+            task.report(f"Saving {target.name}...")
+            project = read_project(job.input_copy)  # the copy the test copies were written from
+            saved = export_project(
+                project, request.plate, plan.edits, item.path, target, opened=opened, fit_safe=request.fit_safe, overwrite=True
+            )
+            job.log(f"exported {item.name} to {saved}")
+            if sliced is None:
+                return ExportOutcome(item.name, saved, None, measured_s)
+            if task.cancelled:
+                return ExportOutcome(item.name, saved, sliced, measured_s, cancelled=True)
+            task.report(f"Saved {saved.name}. Slicing plate {request.plate} once more for the sliced file...")
+            try:
+                run = export_sliced(
+                    request.exe,
+                    item.path,
+                    request.plate,
+                    job.new_run_dir(f"{item.name}-export"),
+                    sliced,
+                    opened=opened,
+                    timeout_s=timeout_s,
+                    allow_newer_file=request.allow_newer_file,
+                    overwrite=True,
+                    keep_files=keep_files,
+                    cancel=task.cancel_event,
+                    slice_fn=slice_fn,
+                )
+            except (ExportError, OSError) as exc:
+                job.log(f"sliced file not saved: {exc}")
+                return ExportOutcome(item.name, saved, sliced, measured_s, error=error_text(exc))
+            job.log(*run.log_lines())
+            if run.ok:
+                job.log(f"saved the sliced file {sliced}")
+            return ExportOutcome(item.name, saved, sliced, measured_s, run=run, cancelled=run.status == "cancelled")
+
+        self._exporting = True
+        self._export_slices = sliced is not None
+        self.export_result.setText(escape(f"Saving {target.name}..."))
+        self.export_result.show()
+        self._export_task = Task(
+            work, on_done=self._exported, on_failed=self._export_failed, on_progress=self._export_progress
+        ).start()
+        self._set_controls()
+
+    def cancel_export(self) -> None:
+        if self._export_task is not None and not self._export_task.ended:
+            self._export_task.cancel()
+            self.export_cancel_button.setEnabled(False)
+            self.statusBar().showMessage("Cancelling the export...")
+
+    def _export_progress(self, text: str) -> None:
+        if self._closing:
+            return
+        self.statusBar().showMessage(text)
+        self.export_result.setText(escape(text))
+
+    def _exported(self, outcome: ExportOutcome) -> None:
+        self._exporting = False
+        if self._closing:
+            return
+        self._set_controls()
+        lines = [f"Saved <b>{escape(outcome.target.name)}</b> in {escape(str(outcome.target.parent))}."]
+        problem = ""
+        if outcome.sliced is not None:
+            run = outcome.run
+            if outcome.cancelled:
+                lines.append("The sliced file wasn't saved: cancelled.")
+            elif outcome.error or (run is not None and not run.ok):
+                problem = outcome.error or run.error_text()
+                lines.append(f"The sliced file wasn't saved. {escape(problem)}")
+            elif run is not None and run.result is not None:
+                lines.append(
+                    f"Also saved the sliced file <b>{escape(outcome.sliced.name)}</b>: "
+                    f"{escape(sliced_time_text(run.result.total_s, outcome.measured_s))}"
+                )
+        self.export_result.setText("<br>".join(lines))
+        self.export_result.show()
+        self._export_folder = outcome.target.parent
+        self.export_folder_button.show()
+        self.statusBar().showMessage(f"Exported {outcome.variant} as {outcome.target.name}.", 10000)
+        if problem:
+            QMessageBox.warning(self, "Export", f"{outcome.target.name} was saved, but the sliced file wasn't.\n\n{problem}")
+
+    def _export_failed(self, message: str) -> None:
+        self._exporting = False
+        if self._closing:
+            return
+        self._set_controls()
+        self.export_result.setText(escape(f"Not exported. {message}"))
+        self.export_result.show()
+        self.statusBar().showMessage("The export didn't work.", 8000)
+        QMessageBox.warning(self, "Export", message)
+
+    def _open_export_folder(self) -> None:
+        if self._export_folder is not None:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._export_folder)))
 
     # ------------------------------------------------------------------------
     # Bambu Studio, settings, about
@@ -663,14 +923,14 @@ class MainWindow(QMainWindow):
 
     def _busy(self) -> bool:
         loading = self._load_task is not None and not self._load_task.ended
-        measuring = self._measuring()
-        return loading or measuring
+        return loading or self._measuring() or self._exporting
 
     def _set_controls(self) -> None:
-        """Enable what can be used now: nothing changes the plate or the ticks while measuring."""
+        """Enable what can be used now: nothing changes the plate or the ticks while measuring
+        or exporting."""
         measuring = self._measuring()
         loading = self._load_task is not None and not self._load_task.ended
-        busy = measuring or loading
+        busy = measuring or loading or self._exporting
         self.open_action.setEnabled(not busy)
         self.recent_menu.setEnabled(not busy)
         self.open_button.setEnabled(not busy)
@@ -680,6 +940,7 @@ class MainWindow(QMainWindow):
         self.cancel_button.setVisible(measuring)
         self.cancel_button.setEnabled(measuring)
         self.job_button.setVisible(self.measurement is not None and self.measurement.job is not None and not measuring)
+        self._update_export()
 
     def _save_config(self) -> None:
         try:
@@ -695,7 +956,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         measurement = self.measurement
-        if measurement is not None and measurement.running:
+        slicing = measurement is not None and measurement.running
+        export = self._export_task if self._export_task is not None and not self._export_task.ended else None
+        if slicing or export is not None:
             answer = QMessageBox.question(
                 self,
                 "Hangtime",
@@ -709,8 +972,13 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Stopping Bambu Studio...")
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
-                measurement.cancel()
-                measurement.wait_stopped(60)  # every slicer process tree is killed before the window goes
+                # Every slicer process tree is killed before the window goes.
+                if slicing:
+                    measurement.cancel()
+                    measurement.wait_stopped(60)
+                if export is not None:
+                    export.cancel()
+                    export.wait(60)
             finally:
                 QApplication.restoreOverrideCursor()
         self._closing = True

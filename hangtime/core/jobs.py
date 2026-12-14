@@ -58,6 +58,15 @@ class Job:
     def run_dir(self, variant: str) -> Path:
         return self.root / "runs" / variant
 
+    def new_run_dir(self, name: str) -> Path:
+        """A run folder that doesn't exist yet: runs\\<name>, else runs\\<name>-2 and so on."""
+        base = self.run_dir(name)
+        path, counter = base, 2
+        while path.exists():
+            path = base.with_name(f"{name}-{counter}")
+            counter += 1
+        return path
+
     def variant_path(self, variant: str) -> Path:
         """Where a test copy goes: variants\\<name>.3mf, a fixed name (section 7)."""
         folder = self.root / "variants"

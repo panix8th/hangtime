@@ -26,7 +26,7 @@ The name is a pun: overhangs are the classic place where print time hangs.
 - **Measures instead of guessing:** every variant, the unchanged baseline included, is sliced by your installed Bambu Studio through its command line. The times are the same ones Bambu Studio shows.
 - **Shows the effect of each change** on its own and all combined: total print time, filament weight and a breakdown by feature (overhang wall, support, sparse infill, travel and more).
 - **Fit-safe mode,** on by default. It only allows changes that act inside the part or on its supports.
-- **Exports a normal project 3MF** that opens in Bambu Studio. The file you opened is never modified.
+- **Exports a normal project 3MF** that opens in Bambu Studio, optionally with the sliced file next to it. The export is exactly the file that was measured, and the file you opened is never modified.
 - **Works offline.** Nothing is uploaded, and there is no telemetry.
 
 ## How it works
@@ -34,9 +34,9 @@ The name is a pun: overhangs are the classic place where print time hangs.
 1. You open a project 3MF and pick a plate.
 2. Hangtime reads the plate's settings and checks them against its rules.
 3. For every suggestion you tick, it writes a test copy of the project. Only the per-object settings of that plate change; meshes, positions and all other plates stay byte-identical.
-4. It slices the baseline, each change on its own and all changes combined with `bambu-studio.exe`, in parallel.
+4. It slices the baseline, each change on its own and all changes combined with `bambu-studio.exe`, in parallel. Copies that were sliced before come from a cache.
 5. It reads the slicer's results (print time, filament weight, time per feature) and shows them side by side.
-6. You export the version you like.
+6. You export the version you like. Hangtime saves the very copy it measured and checks it again.
 
 ## Requirements
 
@@ -48,7 +48,7 @@ Hangtime was developed and tested with a Bambu Lab X2D. Other Bambu Lab printers
 
 ## Install and run
 
-**From a release:** if the repository's Releases page has a `Hangtime.exe`, download it and run it. No Python needed.
+**From a release:** if the repository's Releases page has a Hangtime download, unzip it anywhere and run `Hangtime.exe`. Keep the folder together: `Hangtime.exe` needs the `_internal` folder next to it. No Python needed.
 
 **From source:**
 
@@ -64,13 +64,27 @@ On first start Hangtime looks for Bambu Studio in its default folder and in the 
 
 ## Using Hangtime
 
-1. **Open a project:** drag a `.3mf` onto the window or use File > Open.
-2. **Pick a plate.**
+1. **Open a project:** drag a `.3mf` onto the window, use File > Open (Ctrl+O), or pick one of the last five files under File > Open recent.
+2. **Pick a plate:** each card shows the plate's picture, its objects and their filament colors.
 3. **Choose fit-safe mode:** leave it on if the parts must fit pieces you've already printed.
-4. **Review the suggestions:** each one shows the current value, the proposed value, the affected objects and its trade-offs. Untick anything you don't want.
-5. **Click Measure.** A plate with a detailed model and tree supports can take a few minutes per variant.
-6. **Compare:** the results table shows time and weight against the baseline. The bar chart shows where the time goes.
-7. **Export:** pick a variant and save it. Open it in Bambu Studio, slice and print as usual.
+4. **Review the suggestions:** each one shows the current value and where it comes from, the proposed value, the affected objects and its trade-offs. Untick a suggestion or single objects you don't want. Some rules offer two options; only one of them can be ticked. Greyed-out rows are locked by fit-safe mode and say why.
+5. **Click Measure.** Hangtime slices the unchanged plate (V0), one test copy per ticked suggestion (V1, V2 ...) and Vall with all of them together. A detailed plate takes about half a minute to a few minutes per copy. Cancel stops every running slice.
+6. **Compare:** the results table lists V0 first, then the copies from fastest to slowest, with time and filament against V0. "Where the time goes" shows one bar per copy, split by feature; hover a segment for its time, or switch to a table. "Changes" lists the exact lines each copy changes.
+7. **Export:** select a copy in the results and click Export (or File > Export, Ctrl+E). Hangtime suggests `<original name> - faster plate N.3mf` next to the original. Tick "Also save sliced file" to also get `<name>.gcode.3mf`, sliced once more by Bambu Studio and ready to print. Open the project in Bambu Studio, check it and print as usual.
+
+Hangtime never writes over the file you opened, and it asks before replacing any other file.
+
+## Settings
+
+File > Settings (Ctrl+,):
+
+- **Bambu Studio:** the path to `bambu-studio.exe` and its version. Leave it empty to use the installation Hangtime finds itself. **Test** slices the selected plate of the open file, unchanged, and shows the time.
+- **Parallel slices:** how many copies Bambu Studio slices at the same time, 1 to 4 (default 2). Parallel slices give the same times as one at a time; lower the number if the PC gets sluggish.
+- **Time limit per slice:** a slice that takes longer is stopped and marked failed (default 20 minutes).
+- **Keep debug files:** keeps each copy's sliced G-code in the job folder.
+- **Result cache:** how many results are cached, and **Clear cache** to slice everything again next time.
+
+Hangtime also remembers the window's size and position, the last folder and the recent files.
 
 ## Fit-safe mode
 
@@ -86,7 +100,7 @@ Fit-safe mode is for parts of an assembly whose other parts are already printed.
 
 | Check | Suggestion | Trade-off |
 | --- | --- | --- |
-| Overhang wall speeds below 30 / 20 / 10 / 10 mm/s | 30 / 20 / 10 / 10 mm/s, or the project's own values | Overhang surfaces can get slightly rougher |
+| Overhang wall speeds below 30 / 20 / 10 / 10 mm/s | 30 / 20 / 10 / 10 mm/s, or the project's own values (fit-safe off only) | Overhang surfaces can get slightly rougher |
 | Support base spacing below 1.0 mm | 1.5 mm, or 2.5 mm for parts standing on a large area | Lighter supports |
 | More than 3 top support interface layers | 3 | None expected: pattern, spacing and gaps stay |
 | More than 4 walls | 4, optionally 3 | Slightly less strength with 3 |
@@ -106,15 +120,22 @@ Everything lives in `%LOCALAPPDATA%\Hangtime\`:
 
 - `config.json`: settings, such as the path to Bambu Studio and the number of parallel slices
 - `cache\`: results of earlier slices, so unchanged variants aren't sliced twice
-- `jobs\`: one folder per analysis with the test copies, the slicer results and a `log.txt`
+- `jobs\`: one folder per measurement with a copy of the opened file (`input.3mf`), the test copies (`variants\`), the slicer's output (`runs\`), `report.json` and `log.txt`. Results > Open job folder opens it.
+- `error.log`: only written when Hangtime hits an unexpected error
+
+Job folders aren't deleted automatically. Delete old ones whenever you like.
 
 ## Troubleshooting
 
 - **Bambu Studio not found:** set the path to `bambu-studio.exe` in Settings. The default is `C:\Program Files\Bambu Studio\bambu-studio.exe`.
 - **"File version not supported" (code -24):** the project was saved by a newer Bambu Studio. Update Bambu Studio, or accept Hangtime's offer to slice it anyway.
-- **A variant shows "no effect":** the change didn't reach the slicer, often because the object prints with a different nozzle variant than expected. Please report it with the job's `log.txt`.
-- **Times differ from what Bambu Studio shows:** make sure Hangtime uses the same Bambu Studio installation you slice with in the app (Settings shows its version).
+- **A variant shows "no effect" or another warning in Status:** hover the row for the warning. "No effect" means the change didn't reach the slicer, often because the object prints with a different nozzle variant than expected. Please report it with the job's `log.txt`.
+- **Times differ from what Bambu Studio shows:** make sure Hangtime uses the same Bambu Studio installation you slice with in the app (Settings shows its version). Two slices of the same file can differ by a second or two.
 - **Slicing is slow or the PC gets sluggish:** lower the number of parallel slices in Settings.
+- **A slice is stopped at the time limit:** raise the time limit in Settings.
+- **"Changed on disk after it was opened":** the project was saved again while Hangtime had it open. Open it again, then measure.
+- **Export says a file couldn't be saved:** close it in Bambu Studio or any other program that has it open, then export again.
+- **Hangtime.exe shows an error or closes:** the details are in `%LOCALAPPDATA%\Hangtime\error.log`.
 - **Reporting a bug:** attach the `log.txt` from the job folder and say which Bambu Studio and Windows versions you use. Please don't attach model files you're not allowed to share.
 
 ## Privacy
@@ -145,20 +166,36 @@ Build a standalone `Hangtime.exe`:
 python -m PyInstaller packaging\hangtime.spec
 ```
 
+The build lands in `dist\Hangtime\` (add `--noconfirm` to replace an earlier one). It's a one-folder build, so the Qt libraries stay replaceable as the LGPL-3.0 requires. Zip that folder to share it.
+
+Command-line tools, handy for checks and bug reports (each takes `--help`):
+
+- `python -m hangtime.cli slice project.3mf --plate 1`: slices one plate, unchanged, and prints the results
+- `python -m hangtime.cli info project.3mf`: plates, objects and effective settings
+- `python -m hangtime.cli analyze project.3mf --plate 1`: the suggestions for a plate (`--no-fit-safe` turns fit-safe mode off)
+- `python -m hangtime.cli measure project.3mf --plate 1`: writes and slices the test copies, like the Measure button
+- `python -m hangtime.cli clear-cache`: deletes every cached result
+
 Project layout:
 
 ```text
 hangtime/
-  __main__.py        starts the app
+  __main__.py        starts the window (python -m hangtime)
+  cli.py             the command-line tools
   core/              everything without a user interface
     bambu_cli.py     finds and runs bambu-studio.exe, reads result.json
-    threemf.py       reads and writes 3MF files, effective settings
+    threemf.py       reads 3MF files: plates, objects, effective settings
     rules.py         the time-waster rules (one table)
-    variants.py      builds and verifies test copies
-    jobs.py          queue, parallel slices, cache, job folders
-  ui/                PySide6 window, dialogs and widgets
+    variants.py      writes and verifies test copies
+    batch.py         the slicing queue: parallel slices, cancel, sanity checks, report.json
+    cache.py         results of earlier slices
+    jobs.py          job folders and log.txt
+    export.py        saves the chosen copy and the sliced file
+    config.py        config.json
+    formatting.py    times and weights as text
+  ui/                the PySide6 window, dialogs and widgets
 assets/              icon, logo, banner and the Archivo font
-packaging/           PyInstaller spec
+packaging/           PyInstaller spec and launcher
 tests/               pytest tests; fixtures/ is ignored by git
 ```
 
